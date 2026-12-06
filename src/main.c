@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <pcap.h>
+#include "dispatch.h"
 
 /* Capture the full packet; 65535 is the maximum IP packet size. */
 #define SNAPLEN    65535
@@ -79,12 +80,9 @@ static void packet_handler(u_char *user,
                             const struct pcap_pkthdr *hdr,
                             const u_char *packet)
 {
-    /* Suppress "unused parameter" warnings until we use these in later stages. */
     (void)user;
-    (void)packet;
-
     pkt_count++;
-    printf("[%ld] DNS response: %u bytes\n", pkt_count, hdr->caplen);
+    dispatch(hdr, (const uint8_t *)packet);
 }
 
 int main(int argc, char *argv[])
