@@ -15,8 +15,8 @@
    This only affects live capture; it does not limit how long we run. */
 #define TIMEOUT_MS 1000
 
-/* We only want DNS responses: packets whose UDP source port is 53. */
-#define BPF_FILTER "udp src port 53"
+/* Capture DNS responses (UDP src 53) and HTTP requests (TCP dst 80). */
+#define BPF_FILTER "udp src port 53 or tcp dst port 80"
 
 typedef struct {
     const char *iface;        /* -i: live capture on this interface (e.g. en0) */
