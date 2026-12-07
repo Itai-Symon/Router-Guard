@@ -1,4 +1,5 @@
 #include "dns.h"
+#include "domainlist.h"
 #include <stdio.h>
 #include <string.h>
 #include <arpa/inet.h>  /* inet_ntop */
@@ -113,6 +114,10 @@ void dns_handle(const Packet *pkt)
     /* Skip QTYPE (2 bytes) + QCLASS (2 bytes) */
     if (offset + 4 > len) return;
     offset += 4;
+
+    /* If a domain list is loaded, ignore responses for domains not on it.
+       If no list is loaded (no -d flag), print everything — useful for testing. */
+    if (domainlist_is_active() && !domainlist_match(qname)) return;
 
     /* ── Answer section ─────────────────────────────────────────────── */
     for (uint16_t i = 0; i < ancount && offset < len; i++) {

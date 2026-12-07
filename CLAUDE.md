@@ -79,8 +79,8 @@ AI-extracted text and intentionally not followed.
 4. DNS response parser: header, question name (length-prefixed labels, compression pointers with a
    jump limit), A/AAAA answers. Print: client IP, queried domain, resolved IPs. Unit tests.
 5. Domain list: hash set + label-boundary parent matching. Print only matches.
-6. TLS ClientHello -> SNI (TCP 443), with a per-flow packet limit.
-7. HTTP Host header (TCP 80).
+6. HTTP Host header (TCP 80).
+7. TLS ClientHello -> SNI (TCP 443), with a per-flow packet limit.
 8. Alerts: queue + sender (libcurl), dedupe, retries. Keep the thread count minimal.
 9. Stats, signals, graceful shutdown.
 10. Builds: Linux and OpenWrt SDK package. Test inside an OpenWrt VM.
