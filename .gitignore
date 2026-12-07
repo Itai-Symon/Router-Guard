@@ -2,4 +2,5 @@ router-guard
 tests/test_dns
 tests/test_domainlist
 tests/test_http
+tests/test_tls
 *.pcap

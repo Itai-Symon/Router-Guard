@@ -1,6 +1,7 @@
 #include "dispatch.h"
 #include "dns.h"
 #include "http.h"
+#include "tls.h"
 #include <stdio.h>
 #include <arpa/inet.h>  /* inet_ntop, ntohs */
 
@@ -126,7 +127,7 @@ void dispatch(const struct pcap_pkthdr *hdr, const uint8_t *raw)
 
         if (dst_port == 80)
             http_handle(&pkt);
-
-        /* Stage 7: if (dst_port == 443) tls_handle(&pkt); */
+        else if (dst_port == 443)
+            tls_handle(&pkt);
     }
 }
