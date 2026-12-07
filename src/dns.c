@@ -143,12 +143,12 @@ void dns_handle(const Packet *pkt)
         if (rtype == DNS_TYPE_A && rdlength == 4) {
             inet_ntop(AF_INET, msg + offset, resolved, sizeof(resolved));
             printf("DNS  client=%-15s  domain=%-40s  A=%s\n",
-                   pkt->src_ip, qname, resolved);
+                   pkt->dst_ip, qname, resolved);
 
         } else if (rtype == DNS_TYPE_AAAA && rdlength == 16) {
             inet_ntop(AF_INET6, msg + offset, resolved, sizeof(resolved));
             printf("DNS  client=%-15s  domain=%-40s  AAAA=%s\n",
-                   pkt->src_ip, qname, resolved);
+                   pkt->dst_ip, qname, resolved);
         }
         /* CNAME, MX, TXT, etc. are skipped — only resolved IPs matter */
 

@@ -135,7 +135,8 @@ static void test_a_record(void)
     };
 
     Packet pkt;
-    snprintf(pkt.src_ip,  sizeof(pkt.src_ip),  "192.168.1.100");
+    snprintf(pkt.src_ip,  sizeof(pkt.src_ip),  "192.168.0.1");    /* DNS resolver */
+    snprintf(pkt.dst_ip,  sizeof(pkt.dst_ip),  "192.168.1.100");  /* querying client */
     snprintf(pkt.src_mac, sizeof(pkt.src_mac), "aa:bb:cc:dd:ee:ff");
     pkt.payload     = dns_msg;
     pkt.payload_len = (uint16_t)sizeof(dns_msg);

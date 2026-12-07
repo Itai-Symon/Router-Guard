@@ -63,8 +63,9 @@ void dispatch(const struct pcap_pkthdr *hdr, const uint8_t *raw)
 
         proto = ip[9];  /* protocol field: 6 = TCP, 17 = UDP */
 
-        /* Format src IP; the source address starts at byte 12 of the IP header */
+        /* src address at byte 12, dst address at byte 16 of the IPv4 header */
         inet_ntop(AF_INET, ip + 12, pkt.src_ip, sizeof(pkt.src_ip));
+        inet_ntop(AF_INET, ip + 16, pkt.dst_ip, sizeof(pkt.dst_ip));
 
         transport = ip + ihl;
         trans_rem = rem - ihl;
@@ -77,8 +78,9 @@ void dispatch(const struct pcap_pkthdr *hdr, const uint8_t *raw)
            IPv6 extension headers (routing, fragmentation, …) are skipped. */
         proto = ip[6];
 
-        /* Src address starts at byte 8 of the IPv6 header (16 bytes) */
-        inet_ntop(AF_INET6, ip + 8, pkt.src_ip, sizeof(pkt.src_ip));
+        /* src address at byte 8, dst address at byte 24 of the IPv6 header */
+        inet_ntop(AF_INET6, ip + 8,  pkt.src_ip, sizeof(pkt.src_ip));
+        inet_ntop(AF_INET6, ip + 24, pkt.dst_ip, sizeof(pkt.dst_ip));
 
         transport = ip + 40;
         trans_rem = rem - 40;
