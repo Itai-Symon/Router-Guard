@@ -201,7 +201,7 @@ $ sudo ./router-guard -i en0 -d domains.txt -u http://127.0.0.1:8000/alert
 Loaded 3 domain(s) from domains.txt
 Alerts → http://127.0.0.1:8000/alert  (dedupe window: 60 s)
 Capturing on en0  (filter: udp src port 53 or (tcp dst port 80) or (tcp dst port 443))
-SNI  client=192.168.0.10 mac=aa:bb:cc:dd:ee:ff  domain=github.com
+TLS   client=192.168.0.10  domain=github.com
 DNS  client=192.168.0.10     domain=api.github.com                            A=140.82.121.6
 ^C
 ── Stats ───────────────────────────────────────
@@ -220,7 +220,7 @@ DNS  client=192.168.0.10     domain=api.github.com                            A=
 
 A router may serve a large network, so the hot path must stay cheap:
 
-- **Kernel BPF filter.** Only UDP/53 responses and TCP SYN packets to :80 /
+- **Kernel BPF filter.** Only UDP/53 responses and TCP packets to :80 /
   :443 cross into user space. Everything else is dropped by the kernel.
 - **Single event loop.** `poll(2)` watches the pcap fd and every socket
   libcurl asks us to watch (`CURLMOPT_SOCKETFUNCTION`). No threads, no
@@ -251,7 +251,7 @@ alert_enqueue). Deliberate scope choices:
 ### Alert pipeline
 
 `alert_enqueue()` builds the JSON, creates a libcurl easy handle, and hands
-it to the multi stack. The capture thread never blocks on the network.
+it to the multi stack. The capture path never blocks on the network.
 
 - **In-flight cap.** Over the cap → drop and count. No unbounded queue.
 - **Per-(client, domain) dedupe.** Within the dedupe window (default 60s)
