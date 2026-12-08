@@ -27,7 +27,8 @@ void dispatch(const struct pcap_pkthdr *hdr, const uint8_t *raw)
     /* ── Ethernet ──────────────────────────────────────────────────────────── */
     if (cap < ETH_HDR_LEN) return;  /* packet truncated before the header ends */
 
-    /* Source MAC sits at bytes 6–11 of the Ethernet header */
+    /* Ethernet header: bytes 0–5 = dst MAC, bytes 6–11 = src MAC */
+    const uint8_t *dst_mac_bytes = raw;
     const uint8_t *src_mac_bytes = raw + 6;
 
     /* EtherType is at bytes 12–13; the network sends it big-endian,
@@ -90,11 +91,14 @@ void dispatch(const struct pcap_pkthdr *hdr, const uint8_t *raw)
         return;  /* not IPv4 or IPv6 (e.g. ARP); nothing to do */
     }
 
-    /* Format src MAC as a printable string now that we know we care about this packet */
     snprintf(pkt.src_mac, sizeof(pkt.src_mac),
              "%02x:%02x:%02x:%02x:%02x:%02x",
              src_mac_bytes[0], src_mac_bytes[1], src_mac_bytes[2],
              src_mac_bytes[3], src_mac_bytes[4], src_mac_bytes[5]);
+    snprintf(pkt.dst_mac, sizeof(pkt.dst_mac),
+             "%02x:%02x:%02x:%02x:%02x:%02x",
+             dst_mac_bytes[0], dst_mac_bytes[1], dst_mac_bytes[2],
+             dst_mac_bytes[3], dst_mac_bytes[4], dst_mac_bytes[5]);
 
     /* ── Transport layer ───────────────────────────────────────────────────── */
     if (proto == PROTO_UDP) {

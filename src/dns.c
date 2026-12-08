@@ -1,5 +1,6 @@
 #include "dns.h"
 #include "domainlist.h"
+#include "alert.h"
 #include <stdio.h>
 #include <string.h>
 #include <arpa/inet.h>  /* inet_ntop */
@@ -118,6 +119,10 @@ void dns_handle(const Packet *pkt)
     /* If a domain list is loaded, ignore responses for domains not on it.
        If no list is loaded (no -d flag), print everything — useful for testing. */
     if (domainlist_is_active() && !domainlist_match(qname)) return;
+
+    /* Alert once per DNS response — the domain is what matters, not individual IPs.
+       dst_ip/dst_mac = the querying client (receiver of the DNS response). */
+    alert_enqueue(pkt->dst_ip, pkt->dst_mac, qname, "dns");
 
     /* ── Answer section ─────────────────────────────────────────────── */
     for (uint16_t i = 0; i < ancount && offset < len; i++) {

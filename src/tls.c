@@ -1,5 +1,6 @@
 #include "tls.h"
 #include "domainlist.h"
+#include "alert.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -118,4 +119,5 @@ void tls_handle(const Packet *pkt)
     if (domainlist_is_active() && !domainlist_match(domain)) return;
 
     printf("TLS   client=%-15s  domain=%s\n", pkt->src_ip, domain);
+    alert_enqueue(pkt->src_ip, pkt->src_mac, domain, "tls");
 }
