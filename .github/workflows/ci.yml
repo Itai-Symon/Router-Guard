@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  native:
+    name: Linux build + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcap-dev libcurl4-openssl-dev
+
+      - name: Build
+        run: make
+
+      - name: Test
+        run: make test
+
+  openwrt-ipk:
+    name: OpenWrt .ipk build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The package Makefile fetches sources from git. Override the pinned
+      # version to the commit under test so CI always builds the branch's
+      # actual code (not whatever's at HEAD of the default branch).
+      - name: Build .ipk in OpenWrt SDK
+        env:
+          BUILD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          mkdir -p _out
+          chmod 777 _out
+          docker run --rm \
+            -e BUILD_SHA="$BUILD_SHA" \
+            -v "$GITHUB_WORKSPACE/openwrt:/builder/package/router-guard" \
+            -v "$GITHUB_WORKSPACE/_out:/out" \
+            openwrt/sdk:x86-64-23.05.5 \
+            bash -c '
+              set -e
+              cd /builder
+              ./scripts/feeds update -a
+              ./scripts/feeds install -a
+              echo "CONFIG_PACKAGE_router-guard=m" >> .config
+              make defconfig
+              make PKG_SOURCE_VERSION="$BUILD_SHA" \
+                   package/router-guard/compile V=s
+              cp bin/packages/x86_64/base/router-guard*.ipk /out/
+            '
+          ls -la _out/
+
+      - name: Upload .ipk
+        uses: actions/upload-artifact@v4
+        with:
+          name: router-guard-ipk
+          path: _out/*.ipk
