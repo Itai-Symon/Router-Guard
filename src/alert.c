@@ -2,279 +2,410 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <time.h>
 #include <stdint.h>
-#include <stdatomic.h>
-#include <pthread.h>
-#include <unistd.h>
+#include <poll.h>
 #include <curl/curl.h>
 
-/* ── Tunables ──────────────────────────────────────────────────────── */
-#define QUEUE_CAP      256   /* max queued events before we start dropping  */
-#define MAX_RETRIES      3   /* POST attempts; delays are 1 s, 2 s          */
-#define DEDUPE_BUCKETS 512   /* hash table size for the dedupe map          */
+/* ── Tunables ──────────────────────────────────────────────────────────── */
+#define MAX_INFLIGHT    128      /* easy handles alive in the multi at once   */
+#define DEDUPE_BUCKETS  512      /* hash table size for (client, domain) map  */
+#define SHUTDOWN_GRACE_MS 2000   /* how long to pump the loop on alert_stop  */
 
-/* ── Alert event ───────────────────────────────────────────────────── */
-typedef struct {
-    char timestamp[32];
-    char client_ip[46];
-    char client_mac[18];
-    char domain[256];
-    char source[8];     /* "dns", "http", or "tls" */
-} AlertEvent;
+/* ── In-flight transfer context ────────────────────────────────────────── */
+/* libcurl does NOT copy CURLOPT_POSTFIELDS or CURLOPT_HTTPHEADER, so the
+   body and header slist have to live until the transfer completes. */
+typedef struct TransferCtx {
+    CURL              *easy;
+    struct curl_slist *hdrs;
+    char               json[700];
+    struct TransferCtx *prev, *next;
+} TransferCtx;
 
-/* ── Bounded ring-buffer queue ─────────────────────────────────────── */
-static struct {
-    AlertEvent      events[QUEUE_CAP];
-    int             head;        /* next write slot  */
-    int             tail;        /* next read slot   */
-    int             count;
-    pthread_mutex_t lock;
-    pthread_cond_t  not_empty;
-} q;
-
-/* ── Dedupe map ────────────────────────────────────────────────────── */
+/* ── Dedupe table (single-threaded; no lock needed) ───────────────────── */
 typedef struct DedupeNode {
-    char                key[300];   /* "client_ip:domain" */
+    char                key[300];    /* "client_ip:domain" */
     time_t              last_sent;
     struct DedupeNode  *next;
 } DedupeNode;
 
-static DedupeNode      *dedupe_table[DEDUPE_BUCKETS];
-static pthread_mutex_t  dedupe_lock = PTHREAD_MUTEX_INITIALIZER;
+static DedupeNode *g_dedupe[DEDUPE_BUCKETS];
 
-/* ── Module globals ────────────────────────────────────────────────── */
-static char          g_url[512];
-static int           g_dedupe_secs    = 60;
-static int           g_active         = 0;
-static volatile int  g_stop           = 0;
-static int           g_sender_started = 0;  /* tracks whether alert_start was called */
-static pthread_t     g_sender_tid;
-static atomic_long   g_stat_sent    = 0;
-static atomic_long   g_stat_dropped = 0;
+/* ── curl multi state & sockets we want poll() to watch ──────────────── */
+static CURLM *g_multi = NULL;
 
-/* ── Internal helpers ──────────────────────────────────────────────── */
+typedef struct {
+    curl_socket_t fd;
+    short         events;   /* POLLIN | POLLOUT */
+} WatchedFd;
+
+static WatchedFd       g_watch[ALERT_MAX_POLLFDS];
+static int             g_nwatch = 0;
+
+/* Deadline requested by curl's timer callback (-1 = none). */
+static long            g_timer_ms = -1;
+static struct timespec g_timer_set_at;
+
+/* ── Linked list of outstanding transfers (for shutdown cleanup) ──────── */
+static TransferCtx *g_inflight = NULL;
+static int          g_inflight_n = 0;
+
+/* ── Module state ─────────────────────────────────────────────────────── */
+static char g_url[512];
+static int  g_dedupe_secs = 60;
+static int  g_active      = 0;
+static long g_stat_sent    = 0;
+static long g_stat_dropped = 0;
+
+/* ── Small helpers ─────────────────────────────────────────────────────── */
 
 static uint32_t hash_str(const char *s)
 {
     uint32_t h = 5381;
-    while (*s)
-        h = h * 33 ^ (unsigned char)*s++;
+    while (*s) h = h * 33 ^ (unsigned char)*s++;
     return h;
 }
 
+static long monotonic_ms_since(const struct timespec *t0)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long)(now.tv_sec - t0->tv_sec) * 1000L
+         + (now.tv_nsec - t0->tv_nsec) / 1000000L;
+}
+
+static void ctx_link(TransferCtx *c)
+{
+    c->prev = NULL;
+    c->next = g_inflight;
+    if (g_inflight) g_inflight->prev = c;
+    g_inflight = c;
+    g_inflight_n++;
+}
+
+static void ctx_unlink(TransferCtx *c)
+{
+    if (c->prev) c->prev->next = c->next;
+    else         g_inflight     = c->next;
+    if (c->next) c->next->prev = c->prev;
+    g_inflight_n--;
+}
+
+static void ctx_destroy(TransferCtx *c)
+{
+    if (c->hdrs) curl_slist_free_all(c->hdrs);
+    free(c);
+}
+
 /*
- * Check whether this (client_ip, domain) pair should fire an alert now.
- * Returns 1 (allow) if it's a new pair or the dedupe window has expired,
- * 0 (suppress) if an alert was already sent within the window.
+ * Returns 1 if this (client_ip, domain) alert should be sent now,
+ * 0 if an identical alert was sent within g_dedupe_secs.
  */
 static int dedupe_allow(const char *client_ip, const char *domain)
 {
-    char     key[300];
+    char key[300];
     snprintf(key, sizeof(key), "%s:%s", client_ip, domain);
     uint32_t idx = hash_str(key) & (DEDUPE_BUCKETS - 1);
     time_t   now = time(NULL);
 
-    pthread_mutex_lock(&dedupe_lock);
-
-    for (DedupeNode *n = dedupe_table[idx]; n; n = n->next) {
+    for (DedupeNode *n = g_dedupe[idx]; n; n = n->next) {
         if (strcmp(n->key, key) == 0) {
-            if (now - n->last_sent < g_dedupe_secs) {
-                pthread_mutex_unlock(&dedupe_lock);
-                return 0;  /* still within window */
-            }
-            n->last_sent = now;  /* window expired — reset and allow */
-            pthread_mutex_unlock(&dedupe_lock);
+            if (now - n->last_sent < g_dedupe_secs) return 0;
+            n->last_sent = now;
             return 1;
         }
     }
 
-    /* First time we've seen this pair */
-    DedupeNode *n = malloc(sizeof(DedupeNode));
-    if (n) {
-        snprintf(n->key, sizeof(n->key), "%s", key);
-        n->last_sent   = now;
-        n->next        = dedupe_table[idx];
-        dedupe_table[idx] = n;
-    }
-    pthread_mutex_unlock(&dedupe_lock);
+    DedupeNode *n = malloc(sizeof(*n));
+    if (!n) return 1;  /* OOM here just means an extra POST — acceptable */
+    snprintf(n->key, sizeof(n->key), "%s", key);
+    n->last_sent = now;
+    n->next = g_dedupe[idx];
+    g_dedupe[idx] = n;
     return 1;
 }
 
-/* curl write callback — discard the HTTP response body */
 static size_t write_devnull(void *buf, size_t size, size_t nmemb, void *userp)
 {
     (void)buf; (void)userp;
     return size * nmemb;
 }
 
+/* ── curl multi callbacks ─────────────────────────────────────────────── */
+
 /*
- * Serialise event to JSON and POST it to g_url.
- * Retries up to MAX_RETRIES times with exponential backoff.
- * Returns 1 on success, 0 if all attempts failed.
+ * curl calls this whenever it wants us to watch a socket (add/modify),
+ * or stop watching (remove).  We maintain g_watch[] which the main loop
+ * copies into its pollfd array each iteration.
  */
-static int post_alert(const AlertEvent *ev)
+static int socket_cb(CURL *easy, curl_socket_t s, int what,
+                     void *userp, void *socketp)
 {
-    char json[700];
-    snprintf(json, sizeof(json),
-        "{\"timestamp\":\"%s\","
-         "\"client_ip\":\"%s\","
-         "\"client_mac\":\"%s\","
-         "\"domain\":\"%s\","
-         "\"source\":\"%s\"}",
-        ev->timestamp, ev->client_ip, ev->client_mac, ev->domain, ev->source);
+    (void)easy; (void)userp; (void)socketp;
 
-    int delay = 1;
-    for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
-        CURL *curl = curl_easy_init();
-        if (!curl) return 0;
+    if (what == CURL_POLL_REMOVE) {
+        for (int i = 0; i < g_nwatch; i++) {
+            if (g_watch[i].fd == s) {
+                g_watch[i] = g_watch[--g_nwatch];  /* swap-and-pop */
+                break;
+            }
+        }
+        return 0;
+    }
 
-        struct curl_slist *hdrs = NULL;
-        hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
+    short events = 0;
+    if (what == CURL_POLL_IN  || what == CURL_POLL_INOUT) events |= POLLIN;
+    if (what == CURL_POLL_OUT || what == CURL_POLL_INOUT) events |= POLLOUT;
 
-        curl_easy_setopt(curl, CURLOPT_URL,            g_url);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS,     json);
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     hdrs);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT,        10L);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  write_devnull);
-
-        CURLcode res = curl_easy_perform(curl);
-        curl_slist_free_all(hdrs);
-        curl_easy_cleanup(curl);
-
-        if (res == CURLE_OK) return 1;
-
-        /* Back off before retrying; skip the sleep on the last attempt */
-        if (attempt < MAX_RETRIES - 1) sleep(delay);
-        delay *= 2;  /* 1 s → 2 s */
+    for (int i = 0; i < g_nwatch; i++) {
+        if (g_watch[i].fd == s) {
+            g_watch[i].events = events;
+            return 0;
+        }
+    }
+    if (g_nwatch < ALERT_MAX_POLLFDS) {
+        g_watch[g_nwatch].fd     = s;
+        g_watch[g_nwatch].events = events;
+        g_nwatch++;
     }
     return 0;
 }
 
-/* ── Sender thread ─────────────────────────────────────────────────── */
-static void *sender_fn(void *arg)
+/*
+ * curl calls this to tell us when its state machine next needs attention.
+ *   timeout_ms  < 0  → no timer pending; clear any scheduled wakeup
+ *   timeout_ms == 0  → attention needed now
+ *   timeout_ms  > 0  → attention needed in this many ms
+ */
+static int timer_cb(CURLM *multi, long timeout_ms, void *userp)
 {
-    (void)arg;
-
-    while (1) {
-        AlertEvent ev;
-
-        pthread_mutex_lock(&q.lock);
-        /* Sleep until there is something to send or we are asked to stop */
-        while (q.count == 0 && !g_stop)
-            pthread_cond_wait(&q.not_empty, &q.lock);
-
-        if (g_stop && q.count == 0) {
-            /* Drain complete; exit */
-            pthread_mutex_unlock(&q.lock);
-            break;
-        }
-
-        /* Dequeue one event */
-        ev     = q.events[q.tail];
-        q.tail = (q.tail + 1) % QUEUE_CAP;
-        q.count--;
-        pthread_mutex_unlock(&q.lock);
-
-        if (!dedupe_allow(ev.client_ip, ev.domain)) continue;
-
-        if (post_alert(&ev))
-            atomic_fetch_add(&g_stat_sent, 1);
-    }
-
-    return NULL;
+    (void)multi; (void)userp;
+    g_timer_ms = timeout_ms;
+    clock_gettime(CLOCK_MONOTONIC, &g_timer_set_at);
+    return 0;
 }
 
-/* ── Public API ────────────────────────────────────────────────────── */
+/* ── Completion handling ──────────────────────────────────────────────── */
+
+/* Drain all finished transfers from curl's completion queue. */
+static void drain_completions(void)
+{
+    int      msgs_left;
+    CURLMsg *msg;
+
+    while ((msg = curl_multi_info_read(g_multi, &msgs_left))) {
+        if (msg->msg != CURLMSG_DONE) continue;
+
+        CURL        *easy = msg->easy_handle;
+        TransferCtx *ctx  = NULL;
+        curl_easy_getinfo(easy, CURLINFO_PRIVATE, &ctx);
+
+        if (msg->data.result == CURLE_OK) g_stat_sent++;
+        else                              g_stat_dropped++;
+        /* Transfer-level failures count as drops: no retries, and the
+           event never reached the alert server. */
+
+        curl_multi_remove_handle(g_multi, easy);
+        curl_easy_cleanup(easy);
+        if (ctx) {
+            ctx_unlink(ctx);
+            ctx_destroy(ctx);
+        }
+    }
+}
+
+/* ── Public API ───────────────────────────────────────────────────────── */
 
 int alert_init(const char *url, int dedupe_secs)
 {
     snprintf(g_url, sizeof(g_url), "%s", url);
-    g_dedupe_secs = dedupe_secs;
+    g_dedupe_secs  = dedupe_secs;
+    g_nwatch       = 0;
+    g_timer_ms     = -1;
+    g_stat_sent    = 0;
+    g_stat_dropped = 0;
+    g_inflight     = NULL;
+    g_inflight_n   = 0;
 
-    /* Reset state so alert_init can be called again cleanly after alert_stop */
-    g_stop         = 0;
-    q.head = q.tail = q.count = 0;
-    atomic_store(&g_stat_sent,    0);
-    atomic_store(&g_stat_dropped, 0);
-
-    pthread_mutex_init(&q.lock, NULL);
-    pthread_cond_init(&q.not_empty, NULL);
-
-    /* curl_global_init must be called before any threads are created */
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return -1;
+
+    g_multi = curl_multi_init();
+    if (!g_multi) { curl_global_cleanup(); return -1; }
+
+    curl_multi_setopt(g_multi, CURLMOPT_SOCKETFUNCTION, socket_cb);
+    curl_multi_setopt(g_multi, CURLMOPT_TIMERFUNCTION,  timer_cb);
 
     g_active = 1;
     return 0;
 }
 
-int alert_start(void)
-{
-    if (!g_active) return -1;
-    int r = pthread_create(&g_sender_tid, NULL, sender_fn, NULL);
-    if (r == 0) g_sender_started = 1;
-    return r;
-}
-
 int alert_is_active(void) { return g_active; }
+int alert_inflight(void)  { return g_inflight_n; }
 
 int alert_enqueue(const char *client_ip, const char *client_mac,
                   const char *domain,    const char *source)
 {
     if (!g_active) return 0;
 
-    AlertEvent ev;
+    /* Dedupe before allocating anything */
+    if (!dedupe_allow(client_ip, domain)) return 1;
 
-    /* Timestamp at capture time, not send time */
-    time_t    now = time(NULL);
-    struct tm tm_buf;
-    struct tm *tm = gmtime_r(&now, &tm_buf);
-    strftime(ev.timestamp, sizeof(ev.timestamp), "%Y-%m-%dT%H:%M:%SZ", tm);
-
-    snprintf(ev.client_ip,  sizeof(ev.client_ip),  "%s", client_ip);
-    snprintf(ev.client_mac, sizeof(ev.client_mac), "%s", client_mac);
-    snprintf(ev.domain,     sizeof(ev.domain),     "%s", domain);
-    snprintf(ev.source,     sizeof(ev.source),     "%s", source);
-
-    pthread_mutex_lock(&q.lock);
-    if (q.count == QUEUE_CAP) {
-        /* Queue full — drop this event rather than blocking the capture thread */
-        pthread_mutex_unlock(&q.lock);
-        atomic_fetch_add(&g_stat_dropped, 1);
+    if (g_inflight_n >= MAX_INFLIGHT) {
+        g_stat_dropped++;
         return 0;
     }
-    q.events[q.head] = ev;
-    q.head  = (q.head + 1) % QUEUE_CAP;
-    q.count++;
-    pthread_cond_signal(&q.not_empty);
-    pthread_mutex_unlock(&q.lock);
+
+    TransferCtx *ctx = malloc(sizeof(*ctx));
+    if (!ctx) { g_stat_dropped++; return 0; }
+    ctx->easy = NULL;
+    ctx->hdrs = NULL;
+
+    char      ts[32];
+    time_t    now = time(NULL);
+    struct tm tm_buf;
+    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ",
+             gmtime_r(&now, &tm_buf));
+
+    snprintf(ctx->json, sizeof(ctx->json),
+        "{\"timestamp\":\"%s\","
+         "\"client_ip\":\"%s\","
+         "\"client_mac\":\"%s\","
+         "\"domain\":\"%s\","
+         "\"source\":\"%s\"}",
+        ts, client_ip, client_mac, domain, source);
+
+    ctx->easy = curl_easy_init();
+    if (!ctx->easy) { free(ctx); g_stat_dropped++; return 0; }
+
+    ctx->hdrs = curl_slist_append(NULL, "Content-Type: application/json");
+
+    curl_easy_setopt(ctx->easy, CURLOPT_URL,            g_url);
+    curl_easy_setopt(ctx->easy, CURLOPT_POSTFIELDS,     ctx->json);
+    curl_easy_setopt(ctx->easy, CURLOPT_HTTPHEADER,     ctx->hdrs);
+    curl_easy_setopt(ctx->easy, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(ctx->easy, CURLOPT_TIMEOUT,        10L);
+    /* Safe cancellation in event-driven code; also suppresses SIGPIPE */
+    curl_easy_setopt(ctx->easy, CURLOPT_NOSIGNAL,       1L);
+    curl_easy_setopt(ctx->easy, CURLOPT_WRITEFUNCTION,  write_devnull);
+    curl_easy_setopt(ctx->easy, CURLOPT_PRIVATE,        ctx);
+
+    CURLMcode rc = curl_multi_add_handle(g_multi, ctx->easy);
+    if (rc != CURLM_OK) {
+        curl_easy_cleanup(ctx->easy);
+        ctx_destroy(ctx);
+        g_stat_dropped++;
+        return 0;
+    }
+
+    ctx_link(ctx);
     return 1;
+}
+
+int alert_prepare_poll(struct pollfd *fds)
+{
+    for (int i = 0; i < g_nwatch; i++) {
+        fds[i].fd      = g_watch[i].fd;
+        fds[i].events  = g_watch[i].events;
+        fds[i].revents = 0;
+    }
+    return g_nwatch;
+}
+
+long alert_poll_timeout_ms(void)
+{
+    if (g_timer_ms < 0) return -1;
+    long remaining = g_timer_ms - monotonic_ms_since(&g_timer_set_at);
+    return remaining < 0 ? 0 : remaining;
+}
+
+void alert_handle_events(struct pollfd *fds, int nfds)
+{
+    if (!g_active) return;
+
+    int still_running = 0;
+
+    for (int i = 0; i < nfds; i++) {
+        if (fds[i].revents == 0) continue;
+
+        int ev = 0;
+        if (fds[i].revents & (POLLIN  | POLLHUP)) ev |= CURL_CSELECT_IN;
+        if (fds[i].revents & POLLOUT)             ev |= CURL_CSELECT_OUT;
+        if (fds[i].revents & POLLERR)             ev |= CURL_CSELECT_ERR;
+
+        curl_multi_socket_action(g_multi, fds[i].fd, ev, &still_running);
+    }
+
+    /* Fire the timer path when curl's deadline has elapsed.
+       Safe to call even if no timer is pending (curl will ignore). */
+    if (g_timer_ms >= 0 &&
+        monotonic_ms_since(&g_timer_set_at) >= g_timer_ms) {
+        curl_multi_socket_action(g_multi, CURL_SOCKET_TIMEOUT, 0,
+                                 &still_running);
+    }
+
+    drain_completions();
 }
 
 void alert_stop(void)
 {
     if (!g_active) return;
 
-    /* Wake the sender thread and tell it to drain and exit */
-    pthread_mutex_lock(&q.lock);
-    g_stop = 1;
-    pthread_cond_signal(&q.not_empty);
-    pthread_mutex_unlock(&q.lock);
+    /* Grace period: keep pumping the loop so in-flight POSTs can finish. */
+    struct timespec started;
+    clock_gettime(CLOCK_MONOTONIC, &started);
 
-    /* Only join if alert_start was called; alert_stop may be called on
-       error paths where the sender thread was never started */
-    if (g_sender_started) {
-        pthread_join(g_sender_tid, NULL);
-        g_sender_started = 0;
+    while (g_inflight_n > 0 &&
+           monotonic_ms_since(&started) < SHUTDOWN_GRACE_MS) {
+
+        struct pollfd fds[ALERT_MAX_POLLFDS];
+        int n = alert_prepare_poll(fds);
+
+        long tmo = alert_poll_timeout_ms();
+        if (tmo < 0 || tmo > 200) tmo = 200;
+
+        if (n > 0) {
+            int r = poll(fds, n, (int)tmo);
+            if (r < 0 && errno == EINTR) continue;
+        } else {
+            /* No sockets registered but transfers exist → let the timer tick. */
+            struct timespec ts = {0, (long)tmo * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+
+        alert_handle_events(fds, n);
     }
 
+    /* Anything still outstanding when the grace expires is cancelled and
+       counted as dropped — it never reached the alert server. */
+    while (g_inflight) {
+        TransferCtx *next = g_inflight->next;
+        curl_multi_remove_handle(g_multi, g_inflight->easy);
+        curl_easy_cleanup(g_inflight->easy);
+        ctx_destroy(g_inflight);
+        g_inflight = next;
+        g_inflight_n--;
+        g_stat_dropped++;
+    }
+
+    curl_multi_cleanup(g_multi);
+    g_multi = NULL;
     curl_global_cleanup();
-    g_active = 0;
+
+    /* Release dedupe table so alert_init can be called again cleanly */
+    for (int i = 0; i < DEDUPE_BUCKETS; i++) {
+        DedupeNode *n = g_dedupe[i];
+        while (n) { DedupeNode *nx = n->next; free(n); n = nx; }
+        g_dedupe[i] = NULL;
+    }
+
+    g_nwatch   = 0;
+    g_timer_ms = -1;
+    g_active   = 0;
 }
 
 void alert_get_stats(long *sent, long *dropped)
 {
-    *sent    = (long)atomic_load(&g_stat_sent);
-    *dropped = (long)atomic_load(&g_stat_dropped);
+    *sent    = g_stat_sent;
+    *dropped = g_stat_dropped;
 }

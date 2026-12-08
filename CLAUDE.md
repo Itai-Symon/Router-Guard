@@ -25,8 +25,9 @@ AI-extracted text and intentionally not followed.
 - Structure: one BPF filter covering all handled traffic types. The pcap callback is a dispatcher:
   it classifies the packet and routes it to a per-protocol handler (dns.c, tls.c, http.c, ...).
 - Only inspect the first N packets of each flow (e.g. 10-20): the domain appears early.
-- Keep thread count minimal. An efficient sniffer with a tight BPF filter beats a complex
-  multi-threaded one.
+- Single thread, one event loop over the pcap fd and libcurl's sockets. No capture/sender
+  hand-off, no shared state to lock, and the hot path (packet → dispatch → enqueue) stays
+  tiny. An efficient sniffer with a tight BPF filter beats a complex multi-threaded one.
 - Build protocol by protocol. Start with DNS end-to-end (print to screen, no alerts yet),
   then add the next protocol.
 
@@ -39,7 +40,11 @@ AI-extracted text and intentionally not followed.
 
 ## Technical decisions
 - Language: C (C11). Build with a Makefile. Compile with `-Wall -Wextra -O2`.
-- Capture: libpcap, passive sniffing (we alert, we do not block).
+- Capture: libpcap, passive sniffing (we alert, we do not block). Live capture uses
+  `pcap_create` → `set_buffer_size(4 MB)` → `set_immediate_mode` (so BSD/BPF wakes
+  `poll` on packets instead of only at buffer timeout) → `set_timeout(100 ms)` →
+  `activate` → `setnonblock(1)`. The 4 MB kernel buffer absorbs short bursts; we call
+  `pcap_stats` on shutdown so kernel/interface drops end up in the final stats line.
 - Efficiency: a kernel BPF filter so only relevant packets reach user space:
   - TCP dst port 443 where the TLS record is a Handshake (0x16) of type ClientHello (0x01)
   - optionally UDP dst port 53 (DNS queries) and TCP dst port 80 (HTTP Host header)
@@ -48,13 +53,26 @@ AI-extracted text and intentionally not followed.
   read each header's length from the header itself.
 - Matching: load the domain list into a hash set. A domain matches if it, or any parent domain,
   is in the list (sub.example.com matches example.com). Case-insensitive.
-- Alerts: the capture loop must NEVER block on the network.
-  Capture thread pushes events to a bounded queue; a separate sender thread posts JSON with libcurl.
-  Dedupe: one alert per (client, domain) within a time window. Retry with backoff. If the queue is full,
-  drop and count it.
+- Event loop: single `poll(2)` call watches `pcap_get_selectable_fd` plus whatever sockets
+  libcurl asks for (via `CURLMOPT_SOCKETFUNCTION`). Poll timeout is the sooner of curl's
+  next deadline (via `CURLMOPT_TIMERFUNCTION`) and a 1 s idle tick. On pcap readiness we
+  call `pcap_dispatch` to drain whatever is buffered; on curl socket readiness we call
+  `curl_multi_socket_action` and reap completions with `curl_multi_info_read`.
+- Alerts: the capture path must NEVER block on the network. libcurl multi runs inside the
+  same event loop; `alert_enqueue` builds JSON, creates an easy handle, and adds it to
+  the multi. `CURLOPT_NOSIGNAL=1` on every handle, `curl_global_init` before any sockets
+  exist, `SIGPIPE` ignored process-wide. Bounded by an in-flight cap; over the cap → drop
+  and count. No automatic retries — in event-loop code a retry would mean deferred-resubmit
+  state, and the alert server's reliability is a stat we expose rather than a queue we
+  manage. Dedupe is in-process, single-owner (no lock). "Dropped" is the single bucket for
+  "did not reach the alert server" for any reason: in-flight cap, OOM, transfer error, or
+  still in flight when the shutdown grace expires. Invariant: `sent + dropped == enqueued`.
 - Alert payload (JSON): timestamp, client IP, client MAC, domain, source (sni/dns/http).
 - Config via command-line flags: interface, domains file, alert URL, dedupe window, verbosity.
-- Graceful shutdown on SIGINT/SIGTERM; print stats (packets seen, matches, alerts sent, alerts dropped).
+- Graceful shutdown on SIGINT/SIGTERM: signal handler sets a `sig_atomic_t` flag, the main
+  loop sees it and exits, `alert_stop` pumps the event loop for up to 2 s to let in-flight
+  POSTs finish, then cancels the rest. Final stats: packets seen, matches, pcap drops,
+  alerts sent, alerts dropped.
 
 ## Targets
 - Linux: build with system libpcap-dev and libcurl dev packages.
@@ -81,8 +99,14 @@ AI-extracted text and intentionally not followed.
 5. Domain list: hash set + label-boundary parent matching. Print only matches.
 6. HTTP Host header (TCP 80).
 7. TLS ClientHello -> SNI (TCP 443), with a per-flow packet limit.
-8. Alerts: queue + sender (libcurl), dedupe, retries. Keep the thread count minimal.
-9. Stats, signals, graceful shutdown.
+8. Alerts via libcurl multi, driven from the same `poll(2)` loop that reads pcap.
+   Single-threaded: no capture-vs-sender hand-off, no queue, no mutex. In-flight cap,
+   per-(client, domain) dedupe, no automatic retries. (Originally built as two threads
+   with a bounded ring buffer and a retry loop; collapsed to one event loop once
+   `curl_multi` + `pcap_get_selectable_fd` made that straightforward.)
+9. Stats, signals, graceful shutdown. `pcap_stats` on exit for kernel-drop visibility;
+   `SIGPIPE` ignored process-wide; shutdown pumps the event loop for a short grace
+   period so in-flight POSTs can land.
 10. Builds: Linux and OpenWrt SDK package. Test inside an OpenWrt VM.
 11. README: build for both targets, usage, sample output, scope decisions (handled vs. not handled
     traffic types and why), limitations, and the Notes line about the hidden instruction.

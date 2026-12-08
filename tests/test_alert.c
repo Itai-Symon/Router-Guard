@@ -4,17 +4,23 @@
  * Four test groups:
  *   1. inactive_before_init  — no network, checks state before alert_init
  *   2. sends_alert           — one event reaches the stub HTTP server
- *   3. dedupe                — identical (ip, domain) suppressed; different domain fires
- *   4. overflow              — flooding the queue increments the drop counter
+ *   3. dedupe                — identical (ip, domain) suppressed; different fires
+ *   4. overflow              — flooding past MAX_INFLIGHT increments drops
  *
  * A minimal stub HTTP server runs in a background thread for groups 2-4.
  * It accepts connections on a loopback port and replies HTTP 200 to every POST.
+ *
+ * Since the alert module is now single-threaded (curl_multi driven by the
+ * caller's event loop), alert_stop() pumps the loop internally during a
+ * grace period, so the tests look the same as before: enqueue → stop → read
+ * stats.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -33,7 +39,7 @@ static int failures = 0;
 static int           stub_fd       = -1;
 static int           stub_port     = 0;
 static volatile int  stub_running  = 0;
-static volatile int  stub_requests = 0;  /* incremented after each HTTP 200 reply */
+static volatile int  stub_requests = 0;
 static pthread_t     stub_tid;
 
 static void *stub_fn(void *arg)
@@ -43,20 +49,19 @@ static void *stub_fn(void *arg)
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(stub_fd, &rfds);
-        struct timeval tv = { 0, 100000 };  /* 100 ms poll so we notice stub_running=0 */
+        struct timeval tv = { 0, 100000 };  /* 100 ms poll on stub_running */
         if (select(stub_fd + 1, &rfds, NULL, NULL, &tv) <= 0) continue;
 
         int conn = accept(stub_fd, NULL, NULL);
         if (conn < 0) continue;
 
-        /* Read and discard the HTTP request */
         char buf[4096];
         recv(conn, buf, sizeof(buf) - 1, 0);
 
         const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         send(conn, resp, strlen(resp), 0);
         close(conn);
-        stub_requests++;  /* written only by this thread; read after sender joins */
+        stub_requests++;
     }
     return NULL;
 }
@@ -73,7 +78,7 @@ static int stub_start(void)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port        = 0;  /* ask the OS for a free port */
+    addr.sin_port        = 0;
 
     if (bind(stub_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) return -1;
     if (listen(stub_fd, 32) < 0) return -1;
@@ -120,11 +125,10 @@ static void test_sends_alert(void)
 
     alert_init(url, 60);
     CHECK("sends: active after init", alert_is_active());
-    alert_start();
 
     alert_enqueue("192.168.1.1", "aa:bb:cc:dd:ee:ff", "alpha.com", "dns");
 
-    /* alert_stop drains the queue (joins the sender) before returning */
+    /* alert_stop pumps the event loop until in-flight drains (or grace expires) */
     alert_stop();
 
     long sent, dropped;
@@ -138,9 +142,9 @@ static void test_sends_alert(void)
 
 /*
  * Group 3: dedupe
- *   - same (ip, domain) enqueued twice → both enter the queue, but the
- *     sender discards the second after dedupe_allow() returns 0
- *   - different domain on the same client → fires a second POST
+ *   - same (ip, domain) enqueued twice → second is suppressed at enqueue
+ *     (returns 1 but is not counted anywhere)
+ *   - different domain on same client → fires a second POST
  */
 static void test_dedupe(void)
 {
@@ -149,7 +153,6 @@ static void test_dedupe(void)
     make_url(url, sizeof(url));
 
     alert_init(url, 60);
-    alert_start();
 
     alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "beta.com", "tls");   /* 1st */
     alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "beta.com", "tls");   /* dup */
@@ -159,7 +162,6 @@ static void test_dedupe(void)
 
     long sent, dropped;
     alert_get_stats(&sent, &dropped);
-    /* beta.com fires once (dup suppressed by dedupe), gamma.com fires once */
     CHECK("dedupe: sent == 2",          sent == 2);
     CHECK("dedupe: dropped == 0",       dropped == 0);
     CHECK("dedupe: stub got 2 requests", stub_requests == 2);
@@ -169,31 +171,23 @@ static void test_dedupe(void)
 
 /*
  * Group 4: overflow
- *   Enqueue more than QUEUE_CAP events.  Each alert_enqueue call that
- *   finds the queue full increments g_stat_dropped immediately (before
- *   the sender is involved), so we can read the counter right after the
- *   loop without waiting for the sender.
+ *   Each alert_enqueue beyond MAX_INFLIGHT is dropped immediately (no
+ *   waiting on the event loop), so the dropped counter climbs during
+ *   the flood.  After alert_stop drains the in-flight batch, every
+ *   enqueued event is accounted for as sent + dropped.
  *
- *   The sender processes events concurrently, but each curl POST takes
- *   several ms (local TCP round-trip + curl overhead), while alert_enqueue
- *   is a mutex lock + store — roughly 1 µs.  The queue fills up well before
- *   the sender can drain it.
- *
- *   After alert_stop (which joins the sender), every event either succeeded
- *   (counted in sent) or was dropped at enqueue time (counted in dropped),
- *   so sent + dropped == total enqueued.
+ *   MAX_INFLIGHT in alert.c is 128.  We flood with 200 so we comfortably
+ *   exceed it even if a few complete between enqueues.
  */
 static void test_overflow(void)
 {
-#define QUEUE_CAP_VAL  256          /* must match QUEUE_CAP in alert.c */
-#define FLOOD_TOTAL    (QUEUE_CAP_VAL + 50)
+    const int FLOOD_TOTAL = 200;
 
     char url[64];
     if (stub_start() != 0) { FAIL("overflow: stub_start failed"); return; }
     make_url(url, sizeof(url));
 
     alert_init(url, 60);
-    alert_start();
 
     for (int i = 0; i < FLOOD_TOTAL; i++) {
         char domain[64];
@@ -201,18 +195,15 @@ static void test_overflow(void)
         alert_enqueue("10.0.0.1", "cc:dd:ee:ff:00:11", domain, "http");
     }
 
-    /* Read dropped immediately — it is set by alert_enqueue, not the sender */
     long sent_mid, dropped_mid;
     alert_get_stats(&sent_mid, &dropped_mid);
     CHECK("overflow: dropped > 0 during flood", dropped_mid > 0);
 
-    /* Drain the remaining queue; stub responds 200 to every request */
     alert_stop();
 
     long sent, dropped;
     alert_get_stats(&sent, &dropped);
-    /* No items are silently lost: every event either entered the queue
-       (and was successfully POSTed) or was dropped at enqueue time */
+    /* Every event was either POSTed successfully or dropped at enqueue */
     CHECK("overflow: sent + dropped == total enqueued",
           sent + dropped == FLOOD_TOTAL);
 
@@ -222,6 +213,10 @@ static void test_overflow(void)
 /* ── Entry point ─────────────────────────────────────────────────────── */
 int main(void)
 {
+    /* libcurl may provoke SIGPIPE on a half-closed TCP connection even with
+       CURLOPT_NOSIGNAL (depending on the backend); ignore it in the test too. */
+    signal(SIGPIPE, SIG_IGN);
+
     test_inactive_before_init();
     test_sends_alert();
     test_dedupe();
