@@ -45,7 +45,7 @@ endef
 
 define Build/Compile
 	$(TARGET_CC) \
-		$(TARGET_CFLAGS) -std=c11 -Wall -Wextra -O2 \
+		$(TARGET_CFLAGS) -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -O2 \
 		$(PKG_BUILD_DIR)/src/*.c \
 		-I$(PKG_BUILD_DIR)/src \
 		-o $(PKG_BUILD_DIR)/router-guard \

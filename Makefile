@@ -1,5 +1,9 @@
 CC        = gcc
-CFLAGS    = -Wall -Wextra -O2 -std=c11
+# _DEFAULT_SOURCE exposes the BSD typedefs (u_int, u_char, ...) that
+# libpcap's headers use, and the POSIX functions we call directly
+# (getopt, strdup, clock_gettime, gmtime_r, nanosleep). Under strict
+# -std=c11 alone, glibc hides those behind feature test macros.
+CFLAGS    = -Wall -Wextra -O2 -std=c11 -D_DEFAULT_SOURCE
 LDFLAGS   = -lpcap -lcurl
 TARGET    = router-guard
 SRCS      = src/main.c src/dispatch.c src/dns.c src/domainlist.c src/http.c src/tls.c src/alert.c
