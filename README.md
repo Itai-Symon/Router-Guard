@@ -68,8 +68,14 @@ make test       # builds and runs unit tests (DNS / domainlist / HTTP / TLS / al
 
 ### OpenWrt (router VM)
 
-The `openwrt/` directory is a self-contained OpenWrt package. Point your
-OpenWrt SDK at it and build an `.ipk`:
+The `openwrt/` directory is an OpenWrt package Makefile. Sources are
+fetched from this repo's git remote at build time (`PKG_SOURCE_PROTO:=git`),
+which is the idiomatic OpenWrt pattern — no vendored source copies, no
+drift between the native build and the package build. It defaults to the
+tip of `main`; override `PKG_SOURCE_VERSION` on the make command line to
+pin a specific commit.
+
+Point your OpenWrt SDK at it and build an `.ipk`:
 
 ```bash
 # Inside the OpenWrt SDK tree:
@@ -77,11 +83,24 @@ ln -s /path/to/this/repo/openwrt  package/router-guard
 ./scripts/feeds update -a && ./scripts/feeds install -a
 make menuconfig                               # Network → router-guard → <*>
 make package/router-guard/compile V=s
+
+# Or pin to the exact commit you cloned:
+make PKG_SOURCE_VERSION=<sha> package/router-guard/compile V=s
 ```
 
 The resulting `.ipk` lands under `bin/packages/<arch>/base/` and can be
 `opkg install`ed on the router. Depends on `libpcap` and `libcurl` (declared
 in the package `DEPENDS`).
+
+`PKG_MIRROR_HASH` is set to `skip` — fine for a small project where the
+git fetch is the source of truth; a production package would commit a
+pinned hash for reproducibility.
+
+CI (`.github/workflows/ci.yml`) runs both the native build with unit tests
+and the OpenWrt `.ipk` build inside the SDK container on every push,
+overriding `PKG_SOURCE_VERSION` to the commit under test so CI always
+builds the branch's actual code. The `.ipk` is uploaded as a workflow
+artifact.
 
 ## Usage
 

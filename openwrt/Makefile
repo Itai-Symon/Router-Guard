@@ -15,7 +15,15 @@ PKG_NAME    := router-guard
 PKG_VERSION := 1.0
 PKG_RELEASE := 1
 
-PKG_BUILD_DIR := $(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+# Sources are fetched from the upstream git repo rather than vendored into
+# the package.  Override PKG_SOURCE_VERSION on the make command line (or
+# via sed in CI) to pin a specific commit:
+#   make PKG_SOURCE_VERSION=<sha> package/router-guard/compile
+PKG_SOURCE_PROTO   := git
+PKG_SOURCE_URL     := https://github.com/Itai-Symon/Router-Guard.git
+PKG_SOURCE_VERSION := main
+PKG_SOURCE         := $(PKG_NAME)-$(PKG_VERSION)-$(PKG_SOURCE_VERSION).tar.xz
+PKG_MIRROR_HASH    := skip
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -32,18 +40,14 @@ define Package/router-guard/description
   responses, HTTP Host headers, and TLS ClientHello SNI fields.
 endef
 
-# Copy source files into the SDK build tree.
-define Build/Prepare
-	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) $(CURDIR)/src/*.c $(CURDIR)/src/*.h $(PKG_BUILD_DIR)/
-endef
+# Default Build/Prepare from package.mk unpacks PKG_SOURCE into PKG_BUILD_DIR.
+# After that, sources live at $(PKG_BUILD_DIR)/src/.
 
-# Compile all C files in one shot.  No sub-Makefile needed.
 define Build/Compile
 	$(TARGET_CC) \
-		$(TARGET_CFLAGS) -std=c11 -Wall -Wextra -O2 \
-		$(PKG_BUILD_DIR)/*.c \
-		-I$(PKG_BUILD_DIR) \
+		$(TARGET_CFLAGS) -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -O2 \
+		$(PKG_BUILD_DIR)/src/*.c \
+		-I$(PKG_BUILD_DIR)/src \
 		-o $(PKG_BUILD_DIR)/router-guard \
 		$(TARGET_LDFLAGS) -lpcap -lcurl
 endef
