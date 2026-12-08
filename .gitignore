@@ -3,4 +3,12 @@ tests/test_dns
 tests/test_domainlist
 tests/test_http
 tests/test_tls
+tests/test_alert
 *.pcap
+# ... but keep the committed demo pcap:
+!samples/mixed.pcap
+
+# Python
+.venv/
+__pycache__/
+*.pyc

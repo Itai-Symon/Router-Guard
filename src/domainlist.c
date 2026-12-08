@@ -50,6 +50,20 @@ static int table_insert(const char *domain)
     return 0;
 }
 
+/* Parse one input line (already NUL-terminated).  Skips blanks/comments,
+   normalises to lowercase, inserts into the table.  Returns 1 if inserted,
+   0 if the line was skipped. */
+static int ingest_line(char *line)
+{
+    line[strcspn(line, "\r\n")] = '\0';
+    if (line[0] == '\0' || line[0] == '#') return 0;
+
+    for (char *p = line; *p; p++)
+        *p = (char)tolower((unsigned char)*p);
+
+    return table_insert(line) == 0 ? 1 : 0;
+}
+
 int domainlist_load(const char *path)
 {
     FILE *f = fopen(path, "r");
@@ -58,19 +72,34 @@ int domainlist_load(const char *path)
     char line[256];
     int  count = 0;
 
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = '\0';              /* strip newline */
-        if (line[0] == '\0' || line[0] == '#') continue; /* blank or comment */
-
-        /* Normalise to lowercase so all lookups are case-insensitive */
-        for (char *p = line; *p; p++)
-            *p = (char)tolower((unsigned char)*p);
-
-        if (table_insert(line) == 0) count++;
-    }
+    while (fgets(line, sizeof(line), f))
+        count += ingest_line(line);
 
     fclose(f);
     active = 1;  /* mark as loaded even if the file was empty */
+    return count;
+}
+
+int domainlist_load_buffer(const char *buf, size_t len)
+{
+    char   line[256];
+    size_t i = 0;
+    int    count = 0;
+
+    while (i < len) {
+        /* Copy one line (up to '\n' or end of buffer) into `line`. */
+        size_t j = 0;
+        while (i < len && buf[i] != '\n' && j + 1 < sizeof(line))
+            line[j++] = buf[i++];
+        line[j] = '\0';
+        /* Skip the rest of an over-long line, including its newline. */
+        while (i < len && buf[i] != '\n') i++;
+        if (i < len) i++;  /* consume '\n' */
+
+        count += ingest_line(line);
+    }
+
+    active = 1;
     return count;
 }
 

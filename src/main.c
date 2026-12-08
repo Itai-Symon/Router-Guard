@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <pcap.h>
+#include <curl/curl.h>
 #include "dispatch.h"
 #include "domainlist.h"
 #include "alert.h"
@@ -24,8 +25,9 @@
 typedef struct {
     const char *iface;        /* -i: live capture interface (e.g. en0)     */
     const char *pcap_file;    /* -r: read from a saved .pcap file           */
-    const char *domains_file; /* -d: optional domain watchlist file         */
-    const char *alert_url;    /* -u: optional HTTP endpoint for JSON alerts */
+    const char *domains_file; /* -d: domain watchlist file                  */
+    const char *domains_url;  /* -D: fetch watchlist from this URL at start */
+    const char *alert_url;    /* -u: HTTP endpoint for JSON alerts          */
     int         dedupe_window;/* -w: dedupe window in seconds               */
     int         verbose;      /* -v: extra output                           */
 } Config;
@@ -33,11 +35,12 @@ typedef struct {
 static void usage(const char *prog)
 {
     fprintf(stderr,
-        "Usage: %s [-i <iface> | -r <file>] [-d <domains>] [-u <url>] [-w <secs>] [-v]\n"
+        "Usage: %s [-i <iface> | -r <file>] [-d <file> | -D <url>] [-u <url>] [-w <secs>] [-v]\n"
         "\n"
         "  -i <iface>    Live capture interface (e.g. en0)\n"
         "  -r <file>     Read packets from a saved .pcap file\n"
-        "  -d <domains>  File with one domain per line to watch for\n"
+        "  -d <file>     File with one domain per line to watch for\n"
+        "  -D <url>      Fetch watchlist from this URL at startup (one per line)\n"
         "  -u <url>      POST JSON alerts to this URL\n"
         "  -w <secs>     Suppress duplicate alerts for this many seconds (default: %d)\n"
         "  -v            Verbose output\n",
@@ -50,17 +53,19 @@ static Config parse_args(int argc, char *argv[])
         .iface         = NULL,
         .pcap_file     = NULL,
         .domains_file  = NULL,
+        .domains_url   = NULL,
         .alert_url     = NULL,
         .dedupe_window = DEFAULT_DEDUPE_WINDOW,
         .verbose       = 0,
     };
 
     int opt;
-    while ((opt = getopt(argc, argv, "i:r:d:u:w:v")) != -1) {
+    while ((opt = getopt(argc, argv, "i:r:d:D:u:w:v")) != -1) {
         switch (opt) {
         case 'i': cfg.iface        = optarg;       break;
         case 'r': cfg.pcap_file    = optarg;       break;
         case 'd': cfg.domains_file = optarg;       break;
+        case 'D': cfg.domains_url  = optarg;       break;
         case 'u': cfg.alert_url    = optarg;       break;
         case 'w': cfg.dedupe_window = atoi(optarg);break;
         case 'v': cfg.verbose      = 1;            break;
@@ -80,8 +85,75 @@ static Config parse_args(int argc, char *argv[])
         usage(argv[0]);
         exit(EXIT_FAILURE);
     }
+    if (cfg.domains_file && cfg.domains_url) {
+        fprintf(stderr, "Error: -d and -D are mutually exclusive\n");
+        usage(argv[0]);
+        exit(EXIT_FAILURE);
+    }
 
     return cfg;
+}
+
+/* Growing buffer for the watchlist fetch write callback. */
+typedef struct { char *data; size_t len, cap; } FetchBuf;
+
+/* ~1 MB is plenty for any reasonable watchlist and still bounds memory
+   even if the server returns something unexpected (e.g. an HTML error page). */
+#define FETCH_MAX_BYTES (1024 * 1024)
+
+static size_t fetch_write_cb(void *ptr, size_t size, size_t n, void *userdata)
+{
+    FetchBuf *b   = (FetchBuf *)userdata;
+    size_t    add = size * n;
+    if (b->len + add > FETCH_MAX_BYTES) return 0;   /* abort transfer */
+
+    if (b->len + add + 1 > b->cap) {
+        size_t newcap = b->cap ? b->cap * 2 : 4096;
+        while (newcap < b->len + add + 1) newcap *= 2;
+        char *p = realloc(b->data, newcap);
+        if (!p) return 0;
+        b->data = p;
+        b->cap  = newcap;
+    }
+    memcpy(b->data + b->len, ptr, add);
+    b->len += add;
+    return add;
+}
+
+/*
+ * Fetch the watchlist from `url` and load it into the domain table.
+ * Returns the number of domains loaded, or -1 on failure.  Failures are
+ * soft: the caller prints a warning and continues with an empty list so
+ * the capture loop still runs and the stats line is still printed.
+ */
+static int fetch_domainlist(const char *url)
+{
+    CURL    *h = curl_easy_init();
+    if (!h) return -1;
+
+    FetchBuf buf = {0};
+
+    curl_easy_setopt(h, CURLOPT_URL,            url);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION,  fetch_write_cb);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA,      &buf);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT,        5L);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL,       1L);
+    curl_easy_setopt(h, CURLOPT_FAILONERROR,    1L);   /* 4xx/5xx → error */
+
+    CURLcode rc = curl_easy_perform(h);
+    if (rc != CURLE_OK) {
+        fprintf(stderr, "Warning: could not fetch domain list from %s: %s\n",
+                url, curl_easy_strerror(rc));
+        curl_easy_cleanup(h);
+        free(buf.data);
+        return -1;
+    }
+    curl_easy_cleanup(h);
+
+    int n = domainlist_load_buffer(buf.data, buf.len);
+    free(buf.data);
+    return n;
 }
 
 static long               pkt_count = 0;
@@ -210,6 +282,23 @@ int main(int argc, char *argv[])
         int n = domainlist_load(cfg.domains_file);
         if (n < 0) return EXIT_FAILURE;
         printf("Loaded %d domain(s) from %s\n", n, cfg.domains_file);
+    } else if (cfg.domains_url) {
+        /* Bracketed curl_global_init for the fetch alone; alert_init will
+           do its own pair later if alerts are enabled.  libcurl ref-counts
+           these calls so overlapping pairs are safe. */
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        int n = fetch_domainlist(cfg.domains_url);
+        curl_global_cleanup();
+        if (n < 0) {
+            /* Soft failure per design: start with an active-but-empty
+               watchlist.  The capture loop still runs, but with no
+               entries nothing matches, so no alerts are generated. */
+            (void)domainlist_load_buffer("", 0);
+            printf("Watchlist: starting empty (fetch from %s failed)\n",
+                   cfg.domains_url);
+        } else {
+            printf("Loaded %d domain(s) from %s\n", n, cfg.domains_url);
+        }
     }
 
     int alerts_enabled = 0;

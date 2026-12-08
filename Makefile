@@ -37,4 +37,9 @@ $(TEST_ALERT): tests/test_alert.c src/alert.c src/alert.h
 clean:
 	rm -f $(TARGET) $(TEST_DNS) $(TEST_DOM) $(TEST_HTTP) $(TEST_TLS) $(TEST_ALERT)
 
-.PHONY: clean test
+# One-command demo: starts the backend and runs router-guard against the
+# bundled sample pcap, so the dashboard shows alerts from all three sources.
+demo:
+	./scripts/demo.sh
+
+.PHONY: clean test demo

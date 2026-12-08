@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Router Guard — Demo Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #181b22; --panel2: #222631;
+    --fg: #e6e8ee; --dim: #8b94a7; --accent: #7aa2ff; --good: #78dba9;
+    --bad: #ff8a8a; --border: #2a2f3c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  h1 { margin: 0 0 4px 0; font-size: 20px; }
+  .sub { color: var(--dim); font-size: 13px; margin-bottom: 20px; }
+  .grid { display: grid; grid-template-columns: 1fr 360px; gap: 20px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px;
+  }
+  .panel h2 { margin: 0 0 10px 0; font-size: 14px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: 0.6px; }
+  .status { font-size: 12px; margin-left: 8px; color: var(--dim); }
+  .status.ok { color: var(--good); }
+  .status.err { color: var(--bad); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--dim); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+  tbody tr:hover { background: var(--panel2); }
+  .src { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+  .src.dns  { background: #1e3a5f; color: #a8d0ff; }
+  .src.http { background: #3d2a1f; color: #ffc49a; }
+  .src.tls  { background: #22402b; color: #9fe5b6; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .empty { color: var(--dim); font-style: italic; padding: 20px 10px; text-align: center; }
+
+  textarea {
+    width: 100%; min-height: 220px; padding: 10px;
+    background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 6px;
+    font-family: ui-monospace, Menlo, monospace; font-size: 13px;
+    resize: vertical;
+  }
+  button {
+    margin-top: 8px; padding: 8px 14px;
+    background: var(--accent); color: #0b1020; font-weight: 600;
+    border: 0; border-radius: 6px; cursor: pointer; font-size: 13px;
+  }
+  button:disabled { opacity: 0.5; cursor: wait; }
+  .saved { color: var(--good); font-size: 12px; margin-left: 10px; }
+  .hint  { color: var(--dim); font-size: 12px; margin-top: 10px; }
+  .row-new { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { background: #314158; } to { background: transparent; } }
+</style>
+</head>
+<body>
+  <h1>Router Guard <span class="status" id="conn">connecting…</span></h1>
+  <div class="sub">Live alerts from devices touching watchlisted domains.</div>
+
+  <div class="grid">
+    <div class="panel">
+      <h2>Recent alerts</h2>
+      <table>
+        <thead><tr>
+          <th>Received</th><th>Source</th><th>Client</th><th>Domain</th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div id="empty" class="empty">Waiting for alerts…</div>
+    </div>
+
+    <div class="panel">
+      <h2>Watchlist</h2>
+      <textarea id="domains" spellcheck="false" placeholder="one domain per line"></textarea>
+      <div>
+        <button id="save">Save</button>
+        <span id="saved" class="saved" style="display:none">Saved.</span>
+      </div>
+      <div class="hint">Router-guard fetches this list once at startup.</div>
+    </div>
+  </div>
+
+<script>
+const rowsEl  = document.getElementById("rows");
+const emptyEl = document.getElementById("empty");
+const connEl  = document.getElementById("conn");
+
+function fmtTime(iso) {
+  try { return new Date(iso).toLocaleTimeString(); }
+  catch { return iso || ""; }
+}
+
+function render(alert, isNew) {
+  emptyEl.style.display = "none";
+  const tr = document.createElement("tr");
+  if (isNew) tr.className = "row-new";
+  const src = (alert.source || "").toLowerCase();
+  const client = alert.client_ip + (alert.client_mac && alert.client_mac !== "-"
+                  ? ` (${alert.client_mac})` : "");
+  tr.innerHTML = `
+    <td class="mono">${fmtTime(alert._received_at || alert.timestamp)}</td>
+    <td><span class="src ${src}">${src || "?"}</span></td>
+    <td class="mono">${client}</td>
+    <td class="mono">${alert.domain || ""}</td>`;
+  rowsEl.prepend(tr);
+  // Cap to the most recent 200 rows in the DOM.
+  while (rowsEl.children.length > 200) rowsEl.removeChild(rowsEl.lastChild);
+}
+
+async function loadInitial() {
+  const r = await fetch("/alerts");
+  const list = await r.json();
+  list.forEach(a => render(a, false));
+}
+
+function subscribe() {
+  const es = new EventSource("/alerts/stream");
+  es.onopen    = () => { connEl.textContent = "connected"; connEl.className = "status ok"; };
+  es.onerror   = () => { connEl.textContent = "reconnecting…"; connEl.className = "status err"; };
+  es.onmessage = ev => {
+    try { render(JSON.parse(ev.data), true); } catch (e) {}
+  };
+}
+
+// ── Watchlist editor ───────────────────────────────────────────────────
+const taEl    = document.getElementById("domains");
+const saveBtn = document.getElementById("save");
+const savedEl = document.getElementById("saved");
+
+async function loadDomains() {
+  const r = await fetch("/domains");
+  taEl.value = await r.text();
+}
+
+saveBtn.addEventListener("click", async () => {
+  saveBtn.disabled = true;
+  savedEl.style.display = "none";
+  try {
+    const r = await fetch("/domains", {
+      method: "PUT", headers: {"Content-Type": "text/plain"}, body: taEl.value,
+    });
+    taEl.value = await r.text();
+    savedEl.style.display = "inline";
+    setTimeout(() => (savedEl.style.display = "none"), 1500);
+  } finally {
+    saveBtn.disabled = false;
+  }
+});
+
+loadInitial();
+loadDomains();
+subscribe();
+</script>
+</body>
+</html>
