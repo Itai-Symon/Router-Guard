@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
 #include <pcap.h>
 #include "dispatch.h"
 #include "domainlist.h"
@@ -79,7 +80,8 @@ static Config parse_args(int argc, char *argv[])
     return cfg;
 }
 
-static long pkt_count = 0;
+static long    pkt_count = 0;
+static pcap_t *g_handle  = NULL;  /* file-static so the signal handler can reach it */
 
 static void packet_handler(u_char *user,
                             const struct pcap_pkthdr *hdr,
@@ -88,6 +90,13 @@ static void packet_handler(u_char *user,
     (void)user;
     pkt_count++;
     dispatch(hdr, (const uint8_t *)packet);
+}
+
+/* Called on SIGINT or SIGTERM.  pcap_breakloop is async-signal-safe. */
+static void handle_signal(int sig)
+{
+    (void)sig;
+    if (g_handle) pcap_breakloop(g_handle);
 }
 
 int main(int argc, char *argv[])
@@ -115,42 +124,44 @@ int main(int argc, char *argv[])
                cfg.alert_url, cfg.dedupe_window);
     }
 
-    char   errbuf[PCAP_ERRBUF_SIZE];
-    pcap_t *handle;
+    signal(SIGINT,  handle_signal);
+    signal(SIGTERM, handle_signal);
+
+    char errbuf[PCAP_ERRBUF_SIZE];
 
     if (cfg.pcap_file)
-        handle = pcap_open_offline(cfg.pcap_file, errbuf);
+        g_handle = pcap_open_offline(cfg.pcap_file, errbuf);
     else
-        handle = pcap_open_live(cfg.iface, SNAPLEN, PROMISC, TIMEOUT_MS, errbuf);
+        g_handle = pcap_open_live(cfg.iface, SNAPLEN, PROMISC, TIMEOUT_MS, errbuf);
 
-    if (!handle) {
+    if (!g_handle) {
         fprintf(stderr, "pcap error: %s\n", errbuf);
         alert_stop();
         domainlist_free();
         return EXIT_FAILURE;
     }
 
-    if (pcap_datalink(handle) != DLT_EN10MB) {
+    if (pcap_datalink(g_handle) != DLT_EN10MB) {
         fprintf(stderr, "Error: unsupported link layer %d (expected Ethernet)\n",
-                pcap_datalink(handle));
-        pcap_close(handle);
+                pcap_datalink(g_handle));
+        pcap_close(g_handle);
         alert_stop();
         domainlist_free();
         return EXIT_FAILURE;
     }
 
     struct bpf_program fp;
-    if (pcap_compile(handle, &fp, BPF_FILTER, 1, PCAP_NETMASK_UNKNOWN) == -1) {
-        fprintf(stderr, "pcap_compile failed: %s\n", pcap_geterr(handle));
-        pcap_close(handle);
+    if (pcap_compile(g_handle, &fp, BPF_FILTER, 1, PCAP_NETMASK_UNKNOWN) == -1) {
+        fprintf(stderr, "pcap_compile failed: %s\n", pcap_geterr(g_handle));
+        pcap_close(g_handle);
         alert_stop();
         domainlist_free();
         return EXIT_FAILURE;
     }
-    if (pcap_setfilter(handle, &fp) == -1) {
-        fprintf(stderr, "pcap_setfilter failed: %s\n", pcap_geterr(handle));
+    if (pcap_setfilter(g_handle, &fp) == -1) {
+        fprintf(stderr, "pcap_setfilter failed: %s\n", pcap_geterr(g_handle));
         pcap_freecode(&fp);
-        pcap_close(handle);
+        pcap_close(g_handle);
         alert_stop();
         domainlist_free();
         return EXIT_FAILURE;
@@ -161,12 +172,25 @@ int main(int argc, char *argv[])
            cfg.pcap_file ? cfg.pcap_file : cfg.iface,
            BPF_FILTER);
 
-    pcap_loop(handle, -1, packet_handler, NULL);
+    pcap_loop(g_handle, -1, packet_handler, NULL);
+    /* pcap_loop returns -2 when pcap_breakloop is called (signal), or 0 on EOF */
 
-    pcap_close(handle);
+    pcap_close(g_handle);
+    g_handle = NULL;
+
+    /* Drain the alert queue before reading sent/dropped so the counts are final */
     alert_stop();
     domainlist_free();
 
-    printf("Done. %ld packet(s) seen.\n", pkt_count);
+    printf("\n── Stats ───────────────────────────────────────\n");
+    printf("  Packets seen    : %ld\n", pkt_count);
+    printf("  Domain matches  : %ld\n", dispatch_get_matches());
+    if (cfg.alert_url) {
+        long sent, dropped;
+        alert_get_stats(&sent, &dropped);
+        printf("  Alerts sent     : %ld\n", sent);
+        printf("  Alerts dropped  : %ld\n", dropped);
+    }
+    printf("────────────────────────────────────────────────\n");
     return EXIT_SUCCESS;
 }

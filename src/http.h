@@ -2,8 +2,9 @@
 #include "dispatch.h"
 #include <stdint.h>
 
-/* Called by the dispatcher for every TCP/80 packet */
-void http_handle(const Packet *pkt);
+/* Called by the dispatcher for every TCP/80 packet.
+   Returns 1 if a watchlisted domain was found, 0 otherwise. */
+int http_handle(const Packet *pkt);
 
 /* Extract the Host header value from an HTTP request payload into out[].
    Lowercases the result and strips any port suffix (e.g. "host:8080" → "host").

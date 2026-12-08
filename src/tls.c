@@ -110,14 +110,15 @@ int tls_parse_sni(const uint8_t *p, uint16_t len,
     return 0;  /* no SNI extension found */
 }
 
-void tls_handle(const Packet *pkt)
+int tls_handle(const Packet *pkt)
 {
     char domain[256];
     if (!tls_parse_sni(pkt->payload, pkt->payload_len, domain, sizeof(domain)))
-        return;
+        return 0;
 
-    if (domainlist_is_active() && !domainlist_match(domain)) return;
+    if (domainlist_is_active() && !domainlist_match(domain)) return 0;
 
     printf("TLS   client=%-15s  domain=%s\n", pkt->src_ip, domain);
     alert_enqueue(pkt->src_ip, pkt->src_mac, domain, "tls");
+    return 1;
 }

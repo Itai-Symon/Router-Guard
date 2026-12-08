@@ -86,22 +86,22 @@ int dns_parse_name(const uint8_t *msg, uint16_t msg_len,
     }
 }
 
-void dns_handle(const Packet *pkt)
+int dns_handle(const Packet *pkt)
 {
     const uint8_t *msg = pkt->payload;
     uint16_t       len = pkt->payload_len;
 
     /* ── DNS header (12 bytes) ──────────────────────────────────────── */
-    if (len < 12) return;
+    if (len < 12) return 0;
 
     /* Bit 15 of the Flags field is the QR bit: 0 = query, 1 = response.
        We sniff responses because that's where the resolved IPs appear. */
     uint16_t flags = (uint16_t)((msg[2] << 8) | msg[3]);
-    if (!(flags & 0x8000)) return;
+    if (!(flags & 0x8000)) return 0;
 
     uint16_t qdcount = (uint16_t)((msg[4] << 8) | msg[5]);
     uint16_t ancount = (uint16_t)((msg[6] << 8) | msg[7]);
-    if (qdcount == 0 || ancount == 0) return;
+    if (qdcount == 0 || ancount == 0) return 0;
 
     /* ── Question section ───────────────────────────────────────────── */
     uint16_t offset = 12;
@@ -109,16 +109,16 @@ void dns_handle(const Packet *pkt)
     /* The question name is the domain the client originally asked for */
     char qname[256];
     int next = dns_parse_name(msg, len, offset, qname, sizeof(qname));
-    if (next < 0) return;
+    if (next < 0) return 0;
     offset = (uint16_t)next;
 
     /* Skip QTYPE (2 bytes) + QCLASS (2 bytes) */
-    if (offset + 4 > len) return;
+    if (offset + 4 > len) return 0;
     offset += 4;
 
     /* If a domain list is loaded, ignore responses for domains not on it.
        If no list is loaded (no -d flag), print everything — useful for testing. */
-    if (domainlist_is_active() && !domainlist_match(qname)) return;
+    if (domainlist_is_active() && !domainlist_match(qname)) return 0;
 
     /* Alert once per DNS response — the domain is what matters, not individual IPs.
        dst_ip/dst_mac = the querying client (receiver of the DNS response). */
@@ -159,4 +159,5 @@ void dns_handle(const Packet *pkt)
 
         offset += rdlength;
     }
+    return 1;
 }

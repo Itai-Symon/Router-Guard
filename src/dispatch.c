@@ -20,6 +20,10 @@
    2 bytes TCI (priority bits + VLAN ID) + 2 bytes real EtherType */
 #define VLAN_TAG_LEN  4
 
+static long g_matches = 0;
+
+long dispatch_get_matches(void) { return g_matches; }
+
 void dispatch(const struct pcap_pkthdr *hdr, const uint8_t *raw)
 {
     uint32_t cap = hdr->caplen;  /* bytes actually captured; never read past this */
@@ -112,7 +116,7 @@ void dispatch(const struct pcap_pkthdr *hdr, const uint8_t *raw)
         pkt.payload_len = (uint16_t)(trans_rem - 8);
 
         if (src_port == 53)
-            dns_handle(&pkt);
+            g_matches += dns_handle(&pkt);
 
         /* Stage 7: else if (dst_port == 80) http_handle(&pkt); */
 
@@ -130,8 +134,8 @@ void dispatch(const struct pcap_pkthdr *hdr, const uint8_t *raw)
         pkt.payload_len = (uint16_t)(trans_rem - tcp_hdr_len);
 
         if (dst_port == 80)
-            http_handle(&pkt);
+            g_matches += http_handle(&pkt);
         else if (dst_port == 443)
-            tls_handle(&pkt);
+            g_matches += tls_handle(&pkt);
     }
 }

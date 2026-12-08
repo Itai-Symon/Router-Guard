@@ -17,3 +17,6 @@ typedef struct {
 } Packet;
 
 void dispatch(const struct pcap_pkthdr *hdr, const uint8_t *raw);
+
+/* Total number of packets that matched a watchlisted domain. */
+long dispatch_get_matches(void);
