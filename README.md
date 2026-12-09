@@ -112,7 +112,7 @@ router-guard [-i <iface> | -r <file>] [-d <file> | -D <url>] [-u <url>] [-w <sec
   -d <file>     File with one domain per line to watch for
   -D <url>      Fetch watchlist from this URL at startup (one per line)
   -u <url>      POST JSON alerts to this URL
-  -w <secs>     Suppress duplicate (client, domain) alerts (default: 60)
+  -w <secs>     Suppress duplicate (client, domain, source) alerts (default: 60)
   -v            Verbose output
 ```
 
@@ -254,15 +254,19 @@ alert_enqueue). Deliberate scope choices:
 it to the multi stack. The capture path never blocks on the network.
 
 - **In-flight cap.** Over the cap → drop and count. No unbounded queue.
-- **Per-(client, domain) dedupe.** Within the dedupe window (default 60s)
-  a repeat is silently accepted but not re-sent.
+- **Per-(client, domain, source) dedupe.** Within the dedupe window
+  (default 60s) a repeat of the same tuple is suppressed. Each protocol
+  gets its own window, so DNS, HTTP, and TLS observations for the same
+  domain all fire — this matches Zeek/Suricata's "one event per protocol
+  observation" convention. Suppressions are counted and reported in the
+  final stats line (`Alerts deduped`).
 - **No retries.** In event-loop code, "retry later" means deferred-resubmit
   state. The alert server's reliability is a stat we expose
   (`Alerts dropped`), not a queue we manage.
 - **Shutdown grace.** On SIGINT/SIGTERM the loop exits and `alert_stop`
   pumps curl for up to 2s so in-flight POSTs can land. Still-in-flight at
   the deadline counts as `dropped`.
-- **Invariant.** `sent + dropped == enqueued`.
+- **Invariant.** `sent + dropped + deduped == domain matches`.
 
 ## Demo backend (optional)
 
