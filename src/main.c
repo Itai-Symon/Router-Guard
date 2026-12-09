@@ -407,6 +407,7 @@ int main(int argc, char *argv[])
         alert_get_stats(&sent, &dropped);
         printf("  Alerts sent     : %ld\n", sent);
         printf("  Alerts dropped  : %ld\n", dropped);
+        printf("  Alerts deduped  : %ld\n", alert_suppressed());
     }
     printf("────────────────────────────────────────────────\n");
     return EXIT_SUCCESS;

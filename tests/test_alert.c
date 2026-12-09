@@ -141,10 +141,14 @@ static void test_sends_alert(void)
 }
 
 /*
- * Group 3: dedupe
- *   - same (ip, domain) enqueued twice → second is suppressed at enqueue
- *     (returns 1 but is not counted anywhere)
- *   - different domain on same client → fires a second POST
+ * Group 3: per-source dedupe
+ *   Key is (client_ip, domain, source).  Each protocol gets its own window,
+ *   so DNS, HTTP, and TLS observations for the same domain all fire —
+ *   only an exact repeat within the window is suppressed.
+ *
+ *   The 5 enqueues below exercise: exact-repeat dedupe (beta/tls),
+ *   same-tuple-different-source (beta/http passes), and a fresh tuple
+ *   (gamma/http passes).  Expect 3 sends and 2 suppressions.
  */
 static void test_dedupe(void)
 {
@@ -154,17 +158,20 @@ static void test_dedupe(void)
 
     alert_init(url, 60);
 
-    alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "beta.com", "tls");   /* 1st */
-    alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "beta.com", "tls");   /* dup */
-    alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "gamma.com", "http"); /* new */
+    alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "beta.com",  "tls");  /* send  */
+    alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "beta.com",  "tls");  /* dup   */
+    alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "beta.com",  "http"); /* send  */
+    alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "beta.com",  "http"); /* dup   */
+    alert_enqueue("192.168.1.2", "bb:cc:dd:ee:ff:00", "gamma.com", "http"); /* send  */
 
     alert_stop();
 
     long sent, dropped;
     alert_get_stats(&sent, &dropped);
-    CHECK("dedupe: sent == 2",          sent == 2);
-    CHECK("dedupe: dropped == 0",       dropped == 0);
-    CHECK("dedupe: stub got 2 requests", stub_requests == 2);
+    CHECK("dedupe: sent == 3",            sent == 3);
+    CHECK("dedupe: dropped == 0",         dropped == 0);
+    CHECK("dedupe: suppressed == 2",      alert_suppressed() == 2);
+    CHECK("dedupe: stub got 3 requests",  stub_requests == 3);
 
     stub_stop();
 }

@@ -25,7 +25,7 @@ typedef struct TransferCtx {
 
 /* ── Dedupe table (single-threaded; no lock needed) ───────────────────── */
 typedef struct DedupeNode {
-    char                key[300];    /* "client_ip:domain" */
+    char                key[320];    /* "client_ip:domain:source" */
     time_t              last_sent;
     struct DedupeNode  *next;
 } DedupeNode;
@@ -55,8 +55,9 @@ static int          g_inflight_n = 0;
 static char g_url[512];
 static int  g_dedupe_secs = 60;
 static int  g_active      = 0;
-static long g_stat_sent    = 0;
-static long g_stat_dropped = 0;
+static long g_stat_sent       = 0;
+static long g_stat_dropped    = 0;
+static long g_stat_suppressed = 0;  /* alerts dropped by the dedupe window */
 
 /* ── Small helpers ─────────────────────────────────────────────────────── */
 
@@ -99,13 +100,19 @@ static void ctx_destroy(TransferCtx *c)
 }
 
 /*
- * Returns 1 if this (client_ip, domain) alert should be sent now,
+ * Returns 1 if this (client_ip, domain, source) alert should be sent now,
  * 0 if an identical alert was sent within g_dedupe_secs.
+ *
+ * Source is part of the key so each protocol gets its own window: DNS,
+ * HTTP, and TLS are distinct observations and shouldn't silently suppress
+ * each other.  This matches Zeek/Suricata's convention of one event per
+ * protocol observation; cross-protocol correlation belongs downstream.
  */
-static int dedupe_allow(const char *client_ip, const char *domain)
+static int dedupe_allow(const char *client_ip, const char *domain,
+                        const char *source)
 {
-    char key[300];
-    snprintf(key, sizeof(key), "%s:%s", client_ip, domain);
+    char key[320];
+    snprintf(key, sizeof(key), "%s:%s:%s", client_ip, domain, source);
     uint32_t idx = hash_str(key) & (DEDUPE_BUCKETS - 1);
     time_t   now = time(NULL);
 
@@ -221,12 +228,13 @@ int alert_init(const char *url, int dedupe_secs)
 {
     snprintf(g_url, sizeof(g_url), "%s", url);
     g_dedupe_secs  = dedupe_secs;
-    g_nwatch       = 0;
-    g_timer_ms     = -1;
-    g_stat_sent    = 0;
-    g_stat_dropped = 0;
-    g_inflight     = NULL;
-    g_inflight_n   = 0;
+    g_nwatch          = 0;
+    g_timer_ms        = -1;
+    g_stat_sent       = 0;
+    g_stat_dropped    = 0;
+    g_stat_suppressed = 0;
+    g_inflight        = NULL;
+    g_inflight_n      = 0;
 
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return -1;
 
@@ -248,8 +256,12 @@ int alert_enqueue(const char *client_ip, const char *client_mac,
 {
     if (!g_active) return 0;
 
-    /* Dedupe before allocating anything */
-    if (!dedupe_allow(client_ip, domain)) return 1;
+    /* Dedupe before allocating anything.  Suppressions are tracked so
+       operators can see the real volume behind the alert stream. */
+    if (!dedupe_allow(client_ip, domain, source)) {
+        g_stat_suppressed++;
+        return 1;
+    }
 
     if (g_inflight_n >= MAX_INFLIGHT) {
         g_stat_dropped++;
@@ -409,3 +421,5 @@ void alert_get_stats(long *sent, long *dropped)
     *sent    = g_stat_sent;
     *dropped = g_stat_dropped;
 }
+
+long alert_suppressed(void) { return g_stat_suppressed; }

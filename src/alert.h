@@ -8,7 +8,8 @@
 
 /* Initialise the alert system.  Must be called before any enqueue.
      url          - HTTP endpoint for JSON alerts (POST)
-     dedupe_secs  - suppress duplicate (client_ip, domain) alerts for this long
+     dedupe_secs  - suppress duplicate (client_ip, domain, source) alerts
+                    for this long (each protocol has its own window)
    Returns 0 on success, -1 on error. */
 int alert_init(const char *url, int dedupe_secs);
 
@@ -42,3 +43,6 @@ void alert_stop(void);
 
 /* Cumulative success / drop counters. */
 void alert_get_stats(long *sent, long *dropped);
+
+/* Number of alerts silently suppressed by the dedupe window. */
+long alert_suppressed(void);
